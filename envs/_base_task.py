@@ -2419,10 +2419,14 @@ class Base_Task(gym.Env):
         target_pose = sapien.Pose(p=target_position, q=initial_orientation)
         task['component'].set_kinematic_target(target_pose)
     
-    def _update_extended_segmented_task(self, task, task_index, dt):
+    @staticmethod
+    def _use_legacy_l3_substep_clock() -> bool:
+        return os.environ.get("DOMINO_L3_LEGACY_CLOCK", "0").strip().lower() in ("1", "true", "yes")
+
+    def _update_extended_segmented_task_legacy(self, task, task_index, dt):
         """
-        Update extended segmented trajectory task for evaluation (Level 3).
-        Extend the motion of the last segment after executing all segments.
+        Legacy Level 3 segmented trajectory update (substep-clocked during segments).
+        Opt-in via DOMINO_L3_LEGACY_CLOCK=1 to reproduce earlier evaluation results.
         """
         task['segment_elapsed_time'] += dt
         task['total_elapsed_time'] += dt
@@ -2519,6 +2523,112 @@ class Base_Task(gym.Env):
             
             target_pose = sapien.Pose(p=target_p, q=initial_orientation)
             task['component'].set_kinematic_target(target_pose)
+
+    def _update_extended_segmented_task(self, task, task_index, dt):
+        """
+        Update extended segmented trajectory task for evaluation (Level 3).
+        Use policy step-based position calculation (matching Level 1 / Level 2) so
+        object motion advances strictly by policy step rather than TOPP physics substeps.
+        Extend the motion of the last segment after executing all segments.
+        Set DOMINO_L3_LEGACY_CLOCK=1 to reproduce the legacy substep-clocked behavior.
+        """
+        if task.get('legacy_substep_clock', False) or self._use_legacy_l3_substep_clock():
+            self._update_extended_segmented_task_legacy(task, task_index, dt)
+            return
+        task['total_elapsed_time'] += dt
+        task['remaining_steps'] -= 1
+
+        if task['remaining_steps'] <= 0:
+            if task['revert_to_dynamic']:
+                if 'constrain_z' in task and task['constrain_z'] is not None:
+                    current_pose = task['component'].entity.get_pose()
+                    corrected_p = np.array(current_pose.p)
+                    corrected_p[2] = task['constrain_z']
+                    corrected_pose = sapien.Pose(p=corrected_p, q=current_pose.q)
+                    task['component'].entity.set_pose(corrected_pose)
+
+                task['component'].set_kinematic(False)
+                task['component'].set_linear_velocity(np.zeros(3))
+                task['component'].set_angular_velocity(np.zeros(3))
+            self.active_kinematic_tasks.pop(task_index)
+            return
+
+        segments = task['segments']
+        if not segments:
+            return
+
+        current_pose = task['component'].entity.get_pose()
+        initial_orientation = task.get('initial_orientation')
+        if initial_orientation is None:
+            initial_orientation = current_pose.q
+
+        current_policy_step = getattr(self, 'take_action_cnt', 0)
+        last_policy_step = task.get('last_policy_step', -1)
+
+        if current_policy_step > last_policy_step:
+            task['last_policy_step'] = current_policy_step
+            data_frame_interval = task.get('data_frame_interval', 0.02)
+            target_step = current_policy_step + 1
+
+            cumulative_steps = 0
+            selected_idx = None
+            local_step = 0
+            for idx, seg in enumerate(segments):
+                seg_steps = seg.get('policy_steps')
+                if seg_steps is None:
+                    seg_steps = max(1, int(round(seg['duration'] / max(data_frame_interval, 1e-6))))
+                if target_step <= cumulative_steps + seg_steps:
+                    selected_idx = idx
+                    local_step = target_step - cumulative_steps
+                    break
+                cumulative_steps += seg_steps
+
+            if selected_idx is not None:
+                seg = segments[selected_idx]
+                seg_elapsed_time = local_step * data_frame_interval
+                task['current_segment_idx'] = selected_idx
+                task['segment_elapsed_time'] = seg_elapsed_time
+                task['in_extension_mode'] = False
+                task['policy_target'] = self._compute_segment_position(seg, seg_elapsed_time)
+            else:
+                last_segment = segments[-1]
+                task['last_segment'] = last_segment
+                task['current_segment_idx'] = len(segments)
+                if not task.get('in_extension_mode', False):
+                    task['in_extension_mode'] = True
+                    task['extension_start_time'] = task['total_elapsed_time']
+
+                extra_steps = target_step - cumulative_steps
+                step_displacement = task.get('extension_step_displacement')
+                if step_displacement is None:
+                    extension_velocity = self._get_segment_end_velocity(last_segment)
+                    step_displacement = extension_velocity * data_frame_interval
+                    task['extension_step_displacement'] = step_displacement
+
+                extension_start_pos = task.get('extension_start_pos')
+                if extension_start_pos is None:
+                    extension_start_pos = np.array(
+                        self._compute_segment_position(last_segment, last_segment['duration']),
+                        dtype=float,
+                    )
+                    task['extension_start_pos'] = extension_start_pos
+
+                task['policy_target'] = extension_start_pos + step_displacement * extra_steps
+
+        policy_target = task.get('policy_target')
+        if policy_target is None:
+            policy_target = self._compute_segment_position(segments[0], 0.0)
+
+        current_p = np.array(current_pose.p)
+        alpha = 0.15
+        target_p = current_p + alpha * (np.array(policy_target) - current_p)
+
+        if 'constrain_z' in task and task['constrain_z'] is not None:
+            target_p = np.array(target_p)
+            target_p[2] = task['constrain_z']
+
+        target_pose = sapien.Pose(p=target_p, q=initial_orientation)
+        task['component'].set_kinematic_target(target_pose)
     
     def _compute_segment_position(self, segment: dict, elapsed_time: float) -> np.ndarray:
         """calculate the position of a segment at a given time"""
@@ -2846,6 +2956,7 @@ class Base_Task(gym.Env):
             'extension_start_time': 0.0,
             'last_segment': None,
             'data_frame_interval': data_frame_interval,
+            'legacy_substep_clock': self._use_legacy_l3_substep_clock(),
         }
         self.active_kinematic_tasks.append(task)
     
@@ -3454,9 +3565,11 @@ class Base_Task(gym.Env):
                 total_duration=infinite_duration,
                 explicit_z=workspace_z,
             )
+            l3_clock_mode = 'legacy_substep' if self._use_legacy_l3_substep_clock() else 'policy_step'
             print(f"Dynamic motion initialized (Level 3 extended): "
                   f"num_segments={len(scaled_segments)}, "
-                  f"frame_rate_ratio={FRAME_RATE_RATIO}")
+                  f"frame_rate_ratio={FRAME_RATE_RATIO}, "
+                  f"clock_mode={l3_clock_mode}")
         
         else:
             raise RuntimeError(f"Unknown trajectory type: {trajectory_params['type']}")
